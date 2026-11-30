@@ -1,0 +1,152 @@
+
+package com.xplot.novaweather
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+
+data class WeatherData(
+    val city: String,
+    val temperature: Double,
+    val feelsLike: Double,
+    val humidity: Int,
+    val windSpeed: Double,
+    val pressure: Double,
+    val weatherCode: Int,
+    val isDay: Boolean,
+    val hourly: List<HourlyWeather>,
+    val daily: List<DailyWeather>
+)
+
+data class HourlyWeather(
+    val time: String,
+    val temperature: Double,
+    val weatherCode: Int,
+    val precipitationProbability: Int
+)
+
+data class DailyWeather(
+    val date: String,
+    val weatherCode: Int,
+    val maxTemperature: Double,
+    val minTemperature: Double
+)
+
+object WeatherService {
+
+    private suspend fun request(url: String): JSONObject =
+        withContext(Dispatchers.IO) {
+            val connection = URL(url).openConnection()
+                    as HttpURLConnection
+
+            try {
+                connection.connectTimeout = 15000
+                connection.readTimeout = 15000
+                connection.requestMethod = "GET"
+
+                val response = connection.inputStream
+                    .bufferedReader()
+                    .use { it.readText() }
+
+                JSONObject(response)
+            } finally {
+                connection.disconnect()
+            }
+        }
+
+    suspend fun getWeather(city: String): WeatherData {
+        val encodedCity = URLEncoder.encode(city, "UTF-8")
+
+        val geoUrl =
+            "https://geocoding-api.open-meteo.com/v1/search" +
+            "?name=$encodedCity&count=1&language=ru&format=json"
+
+        val geo = request(geoUrl)
+        val results = geo.optJSONArray("results")
+            ?: throw Exception("Город не найден")
+
+        if (results.length() == 0) {
+            throw Exception("Город не найден")
+        }
+
+        val place = results.getJSONObject(0)
+
+        val latitude = place.getDouble("latitude")
+        val longitude = place.getDouble("longitude")
+        val cityName = place.getString("name")
+
+        val forecastUrl =
+            "https://api.open-meteo.com/v1/forecast" +
+            "?latitude=$latitude" +
+            "&longitude=$longitude" +
+            "&current=temperature_2m,relative_humidity_2m," +
+            "apparent_temperature,is_day,weather_code," +
+            "wind_speed_10m,surface_pressure" +
+            "&hourly=temperature_2m,weather_code," +
+            "precipitation_probability" +
+            "&daily=weather_code,temperature_2m_max," +
+            "temperature_2m_min" +
+            "&forecast_days=7" +
+            "&timezone=auto"
+
+        val json = request(forecastUrl)
+
+        val current = json.getJSONObject("current")
+        val hourlyJson = json.getJSONObject("hourly")
+        val dailyJson = json.getJSONObject("daily")
+
+        val hourlyTimes = hourlyJson.getJSONArray("time")
+        val hourlyTemps = hourlyJson.getJSONArray("temperature_2m")
+        val hourlyCodes = hourlyJson.getJSONArray("weather_code")
+        val hourlyRain = hourlyJson.getJSONArray(
+            "precipitation_probability"
+        )
+
+        val hourlyList = mutableListOf<HourlyWeather>()
+
+        for (i in 0 until minOf(24, hourlyTimes.length())) {
+            hourlyList.add(
+                HourlyWeather(
+                    time = hourlyTimes.getString(i),
+                    temperature = hourlyTemps.getDouble(i),
+                    weatherCode = hourlyCodes.getInt(i),
+                    precipitationProbability = hourlyRain.getInt(i)
+                )
+            )
+        }
+
+        val dailyTimes = dailyJson.getJSONArray("time")
+        val dailyCodes = dailyJson.getJSONArray("weather_code")
+        val dailyMax = dailyJson.getJSONArray("temperature_2m_max")
+        val dailyMin = dailyJson.getJSONArray("temperature_2m_min")
+
+        val dailyList = mutableListOf<DailyWeather>()
+
+        for (i in 0 until minOf(7, dailyTimes.length())) {
+            dailyList.add(
+                DailyWeather(
+                    date = dailyTimes.getString(i),
+                    weatherCode = dailyCodes.getInt(i),
+                    maxTemperature = dailyMax.getDouble(i),
+                    minTemperature = dailyMin.getDouble(i)
+                )
+            )
+        }
+
+        return WeatherData(
+            city = cityName,
+            temperature = current.getDouble("temperature_2m"),
+            feelsLike = current.getDouble("apparent_temperature"),
+            humidity = current.getInt("relative_humidity_2m"),
+            windSpeed = current.getDouble("wind_speed_10m"),
+            pressure = current.getDouble("surface_pressure"),
+            weatherCode = current.getInt("weather_code"),
+            isDay = current.getInt("is_day") == 1,
+            hourly = hourlyList,
+            daily = dailyList
+        )
+    }
+}
